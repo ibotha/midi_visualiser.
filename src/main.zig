@@ -39,13 +39,9 @@ const Header = packed struct {
         var header: Header = std.mem.bytesToValue(Header, bytes);
         header.number_of_tracks = std.mem.bigToNative(u16, header.number_of_tracks);
         header.format = @enumFromInt(std.mem.bigToNative(u16, @intFromEnum(header.format)));
-        std.debug.print("division bytes: {b:0>16}\n", .{header.division.ticks_per_quarter_note});
         if ((header.division.time_code.neg_smpte >> 7) == 0) {
             header.division.ticks_per_quarter_note = std.mem.bigToNative(u16, header.division.ticks_per_quarter_note);
-            std.debug.print("tpqn {any}\n", .{header.division.ticks_per_quarter_note});
-        } else {
-            std.debug.print("time_code {any}\n", .{header.division.time_code});
-        }
+        } else {}
         return header;
     }
 };
@@ -71,7 +67,6 @@ const MidiData = struct {
             chunk_description.length = std.mem.bigToNative(u32, chunk_description.length);
             switch (chunk_description.chunk_type) {
                 ChunkType.HEADER => {
-                    std.debug.print("Found header at {}\n", .{cursor});
                     const header = Header.from_bytes(data.raw_data[(cursor + 8)..(cursor + 8 + 6)]);
                     data.num_tracks = header.number_of_tracks;
                     switch (header.division.ticks_per_quarter_note >> 15) {
@@ -85,7 +80,6 @@ const MidiData = struct {
                     }
                 },
                 ChunkType.TRACK => {
-                    std.debug.print("Found track at {}\n", .{cursor});
                     data.tracks[current_track] = data.raw_data[(cursor + 8) .. cursor + 8 + chunk_description.length];
                     current_track += 1;
                 },
@@ -133,6 +127,22 @@ pub fn draw_file_graph(midi: *const MidiData, graph_height: f32, width: f32) !vo
     }
 }
 
+const MidiEvent = union(enum) {
+    note_off: struct {
+        note: u8,
+        vel: u8,
+    },
+    note_on: struct {
+        note: u8,
+        vel: u8,
+    },
+    control_change: struct {
+        control: u8,
+        vel: u8,
+    },
+    unknown: void,
+};
+
 const TrackParseState = union(enum) {
     reading_delta: u128,
     reading_data_len: u128,
@@ -143,10 +153,11 @@ const TrackParseState = union(enum) {
     err: void,
 };
 
-pub fn draw_track_graph(track: []const u8, graph_height: f32, width: f32, hover: i32) !void {
-    const scale: f32 = @as(f32, @floatFromInt(track.len)) / width;
+pub fn draw_track_graph(track: []const u8, graph_height: f32, width: f32, total_ticks: u128) !u128 {
+    const scale: f32 = @as(f32, @floatFromInt(total_ticks)) / width;
     var idx: usize = 0;
     var parsed_state = TrackParseState{ .reading_delta = 0 };
+    var current_ticks: u128 = 0;
     const border_width = 0.2;
     rl.drawRectangleLinesEx(.{
         .x = -border_width,
@@ -155,19 +166,20 @@ pub fn draw_track_graph(track: []const u8, graph_height: f32, width: f32, hover:
         .height = graph_height + border_width * 2,
     }, border_width, .white);
     var last_message_len: u128 = 0;
+    var event = MidiEvent{ .unknown = undefined };
+    var waiting: bool = true;
+    var pressed_notes = [_]u128{0} ** 128;
     outer_loop: while (idx < track.len) {
         var color: rl.Color = .{ .r = 48, .g = 55, .b = 50, .a = 255 };
-        const norm = @as(f32, @floatFromInt(track[idx])) / 255.0;
-        const height = norm * graph_height;
         const byte = track[idx];
         switch (parsed_state) {
             .reading_delta, .reading_data_len => |*delta| {
-                color.r = 255;
                 delta.* <<= 8;
                 delta.* += byte & 0x7f;
                 if (byte >> 7 == 0) {
                     switch (parsed_state) {
                         .reading_delta => {
+                            current_ticks += delta.*;
                             parsed_state = .{ .reading_status_byte = undefined };
                         },
                         .reading_data_len => {
@@ -178,11 +190,27 @@ pub fn draw_track_graph(track: []const u8, graph_height: f32, width: f32, hover:
                 }
             },
             .reading_status_byte => {
-                color.g = 255;
                 const first_four_bits = byte >> 4;
                 switch (first_four_bits) {
-                    0b1000, 0b1001, 0b1010, 0b1110, 0b1011 => {
-                        color.r = 125;
+                    0b1000 => {
+                        last_message_len = 2;
+                        waiting = true;
+                        event = .{ .note_off = .{ .note = track[idx + 1], .vel = track[idx + 2] } };
+                        parsed_state = .{ .reading_midi_data = 2 };
+                    },
+                    0b1001 => {
+                        last_message_len = 2;
+                        waiting = true;
+                        event = .{ .note_on = .{ .note = track[idx + 1], .vel = track[idx + 2] } };
+                        parsed_state = .{ .reading_midi_data = 2 };
+                    },
+                    0b1011 => {
+                        last_message_len = 2;
+                        waiting = true;
+                        event = .{ .control_change = .{ .control = track[idx + 1], .vel = track[idx + 2] } };
+                        parsed_state = .{ .reading_midi_data = 2 };
+                    },
+                    0b1010, 0b1110 => {
                         last_message_len = 2;
                         parsed_state = .{ .reading_midi_data = 2 };
                     },
@@ -193,7 +221,6 @@ pub fn draw_track_graph(track: []const u8, graph_height: f32, width: f32, hover:
                     0b1111 => {
                         switch (byte & 0b1111) {
                             0b0000, 0b0111 => {
-                                color.r = 255;
                                 parsed_state = .{ .reading_data_len = undefined };
                             },
                             0b1111 => {
@@ -205,40 +232,83 @@ pub fn draw_track_graph(track: []const u8, graph_height: f32, width: f32, hover:
                         }
                     },
                     else => {
+                        waiting = true;
                         parsed_state = .{ .reading_midi_data = last_message_len };
                         continue :outer_loop;
                     },
                 }
             },
             .reading_midi_data => {
-                color.b = 255;
+                if (waiting) {
+                    switch (event) {
+                        .note_on => {
+                            event = .{ .note_on = .{ .note = track[idx], .vel = track[idx + 1] } };
+                        },
+                        .note_off => {
+                            event = .{ .note_off = .{ .note = track[idx], .vel = track[idx + 1] } };
+                        },
+                        .control_change => {
+                            event = .{ .control_change = .{ .control = track[idx], .vel = track[idx + 1] } };
+                        },
+                        .unknown => {},
+                    }
+                }
                 parsed_state.reading_midi_data -= 1;
-                if (parsed_state.reading_midi_data == 0)
+                if (parsed_state.reading_midi_data == 0) {
+                    waiting = false;
                     parsed_state = .{ .reading_delta = 0 };
+                }
             },
             .reading_exclusive => {
-                color.b = 255;
-                color.g = 255;
                 if ((byte & 0b1111) == 0b0111)
                     parsed_state = .{ .reading_delta = 0 };
             },
             .reading_meta_type => {
-                color.r = 255;
-                color.b = 255;
                 parsed_state = .{ .reading_data_len = undefined };
             },
             .err => {},
         }
-        color.a = @as(u8, @intFromFloat(norm * 128)) + 127;
-        if (@as(i32, @intCast(idx)) == hover) {
-            color = .white;
+        if (waiting) {
+            var note_start: f32 = @floatFromInt(current_ticks);
+            waiting = false;
+            const note: u8 = note_select: switch (event) {
+                .note_on => |n| {
+                    pressed_notes[event.note_on.note] = current_ticks;
+                    break :note_select n.note;
+                },
+                .note_off => |n| {
+                    color.r = 195;
+                    if (pressed_notes[event.note_off.note] != 0)
+                        note_start = @floatFromInt(pressed_notes[event.note_off.note]);
+                    pressed_notes[event.note_off.note] = 0;
+                    break :note_select n.note;
+                },
+                .control_change => |n| {
+                    color.g = 205;
+                    if (n.vel == 0) {
+                        if (pressed_notes[0] != 0)
+                            note_start = @floatFromInt(pressed_notes[0]);
+                        pressed_notes[0] = 0;
+                    } else {
+                        pressed_notes[0] = current_ticks;
+                    }
+                    break :note_select @as(u8, 2);
+                },
+                .unknown => {
+                    color.a = 0;
+                    break :note_select @as(u8, 0);
+                },
+            };
+            const norm = @as(f32, @floatFromInt(note)) / 90.0;
+            const height = norm * graph_height;
+            rl.drawRectangleRec(
+                .{ .x = note_start / scale, .y = -height, .width = ((@as(f32, @floatFromInt(current_ticks)) - note_start) / scale), .height = 0.2 },
+                color,
+            );
         }
-        rl.drawRectangleRec(
-            .{ .x = @as(f32, @floatFromInt(idx)) / scale, .y = -height, .width = 1 / scale, .height = height },
-            color,
-        );
         idx += 1;
     }
+    return current_ticks;
 }
 
 pub fn main() anyerror!void {
@@ -269,6 +339,7 @@ pub fn main() anyerror!void {
     var progress: f32 = 0;
     var track = midi.tracks[0];
     var track_num: usize = 0;
+    var total_ticks: u128 = 0;
     // Main game loop
     while (!rl.windowShouldClose()) { // Detect window close button or ESC key
         // Update
@@ -318,35 +389,12 @@ pub fn main() anyerror!void {
         defer rl.endDrawing();
 
         rl.clearBackground(.{ .r = 28, .g = 35, .b = 30, .a = 255 });
-        var hover: i32 = -1;
         {
             camera.begin();
             defer camera.end();
-            const world_pos = rl.getScreenToWorld2D(.{ .x = @floatFromInt(rl.getMouseX()), .y = 0 }, camera);
-            hover = @intFromFloat((world_pos.x / width) * @as(f32, @floatFromInt(track.len)));
-            try draw_track_graph(track, total_height, width, hover);
+            total_ticks = try draw_track_graph(track, total_height, width, total_ticks);
         }
 
-        var buf: [128]u8 = undefined;
-        if (hover >= 0 and hover < track.len) {
-            const idx: usize = @intCast(hover);
-            const byte = track[idx];
-            var var_int: u128 = 0;
-            for (0..16) |i| {
-                if ((idx + i) > track.len) break;
-                const vbyte = track[idx + i];
-                var_int <<= 8;
-                var_int += vbyte & 0x7f;
-                if (vbyte >> 7 == 0) break;
-            }
-            const str = try std.fmt.bufPrintZ(&buf, "{0d} B: {0b:0>8} Hex: {0x:0>2} Char: {0c}", .{byte});
-            rl.drawText(str, 0, 0, 20, .white);
-            const hv = try std.fmt.bufPrintZ(&buf, "Idx: {d}", .{hover});
-            rl.drawText(hv, 0, 22, 20, .white);
-            const var_rep = try std.fmt.bufPrintZ(&buf, "Variable len: {d}", .{var_int});
-            rl.drawText(var_rep, 0, 42, 20, .white);
-        }
-        //rl.drawText("Hello there", 190, 200, 20, .light_gray);
         //----------------------------------------------------------------------------------
     }
 }
